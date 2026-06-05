@@ -595,6 +595,9 @@ async def _build_query_context(
 ):
     ll_entities_context, ll_relations_context, ll_text_units_context = "", "", ""
     hl_entities_context, hl_relations_context, hl_text_units_context = "", "", ""
+    # Initialise combined variables so the return f-string never hits UnboundLocalError
+    # when mode is switched to "local" after hl_keywords returns no results.
+    entities_context, relations_context, text_units_context = "", "", ""
 
     ll_kewwords, hl_keywrds = query[0], query[1]
     if query_param.mode in ["local", "hybrid"]:
@@ -1012,45 +1015,107 @@ def combine_contexts(entities, relationships, sources):
 import networkx as nx
 from collections import defaultdict
 async def find_paths_and_edges_with_stats(graph, target_nodes):
+    """Flow-based resource propagation path retrieval (PathRAG paper, Section "Path Retrieval").
+
+    Replaces the original DFS implementation with the paper's algorithm (Eq. 2/3):
+      - For each source node v_start, initialise S(v_start) = 1, all others 0.
+      - BFS-order propagation: S(v_i) += alpha * S(v_j) / deg(v_j) for each
+        predecessor v_j that has already propagated to v_i.
+      - Pruning: if S(v_i) / deg(v_i) < theta, stop propagating from v_i.
+      - Each node's resource is updated at most once (single BFS pass).
+      - Paths of length 1–3 between source nodes are collected from the
+        reachability information built during propagation.
+
+    Parameters alpha=0.8, theta=0.3 match the values used in the downstream
+    bfs_weighted_paths caller (lines 1124-1125 of the original file).
+
+    Complexity: O(N * E) where the theta pruning cuts most branches early,
+    giving the paper's claimed O(N^2 / ((1-alpha)*theta)) practical bound
+    rather than the DFS's O(N^2 * degree^3).
+    """
+    alpha = 0.8
+    theta = 0.3
 
     result = defaultdict(lambda: {"paths": [], "edges": set()})
-    path_stats = {"1-hop": 0, "2-hop": 0, "3-hop": 0}   
+    path_stats = {"1-hop": 0, "2-hop": 0, "3-hop": 0}
     one_hop_paths = []
     two_hop_paths = []
     three_hop_paths = []
 
-    async def dfs(current, target, path, depth):
+    target_set = set(target_nodes)
 
-        if depth > 3: 
-            return
-        if current == target: 
-            result[(path[0], target)]["paths"].append(list(path))
+    for v_start in target_nodes:
+        # resource[node] = accumulated resource score
+        resource = {v_start: 1.0}
+        # parent[node] = node that propagated resource to it (for path reconstruction)
+        parent = {v_start: None}
+        # depth[node] = hop distance from v_start
+        depth_map = {v_start: 0}
+
+        from collections import deque
+        queue = deque([v_start])
+
+        while queue:
+            v_j = queue.popleft()
+            s_j = resource[v_j]
+            d_j = depth_map[v_j]
+
+            if d_j >= 3:
+                # Do not propagate beyond 3 hops (paths of length >3 not needed)
+                continue
+
+            deg_j = graph.degree(v_j)
+            if deg_j == 0:
+                continue
+
+            # Pruning: if the resource this node can contribute is below theta,
+            # stop propagating (paper Eq. 3 early-stop condition).
+            if s_j / deg_j < theta:
+                continue
+
+            for v_i in graph.neighbors(v_j):
+                if v_i in resource:
+                    # Each node's resource is updated at most once (paper rule).
+                    continue
+                s_i = alpha * s_j / deg_j
+                resource[v_i] = s_i
+                parent[v_i] = v_j
+                depth_map[v_i] = d_j + 1
+                queue.append(v_i)
+
+        # Reconstruct paths from v_start to every reachable target node.
+        for v_end in target_nodes:
+            if v_end == v_start:
+                continue
+            if v_end not in resource:
+                continue
+            # Trace back the path via parent pointers.
+            path = []
+            cur = v_end
+            while cur is not None:
+                path.append(cur)
+                cur = parent[cur]
+            path.reverse()  # now path[0] == v_start, path[-1] == v_end
+
+            hop = len(path) - 1  # number of edges
+            result[(v_start, v_end)]["paths"].append(path)
             for u, v in zip(path[:-1], path[1:]):
-                result[(path[0], target)]["edges"].add(tuple(sorted((u, v))))
-            if depth == 1:
-                path_stats["1-hop"] += 1
-                one_hop_paths.append(list(path))
-            elif depth == 2:
-                path_stats["2-hop"] += 1
-                two_hop_paths.append(list(path))
-            elif depth == 3:
-                path_stats["3-hop"] += 1
-                three_hop_paths.append(list(path))
-            return
-        neighbors = graph.neighbors(current) 
-        for neighbor in neighbors:
-            if neighbor not in path:  
-                await dfs(neighbor, target, path + [neighbor], depth + 1)
+                result[(v_start, v_end)]["edges"].add(tuple(sorted((u, v))))
 
-    for node1 in target_nodes:
-        for node2 in target_nodes:
-            if node1 != node2:
-                await dfs(node1, node2, [node1], 0)
+            if hop == 1:
+                path_stats["1-hop"] += 1
+                one_hop_paths.append(path)
+            elif hop == 2:
+                path_stats["2-hop"] += 1
+                two_hop_paths.append(path)
+            elif hop == 3:
+                path_stats["3-hop"] += 1
+                three_hop_paths.append(path)
 
     for key in result:
         result[key]["edges"] = list(result[key]["edges"])
 
-    return dict(result), path_stats , one_hop_paths, two_hop_paths, three_hop_paths
+    return dict(result), path_stats, one_hop_paths, two_hop_paths, three_hop_paths
 def bfs_weighted_paths(G, path, source, target, threshold, alpha):
     results = [] 
     edge_weights = defaultdict(float)  
