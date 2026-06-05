@@ -595,6 +595,9 @@ async def _build_query_context(
 ):
     ll_entities_context, ll_relations_context, ll_text_units_context = "", "", ""
     hl_entities_context, hl_relations_context, hl_text_units_context = "", "", ""
+    # Initialise combined variables so the return f-string never hits UnboundLocalError
+    # when mode is switched to "local" after hl_keywords returns no results.
+    entities_context, relations_context, text_units_context = "", "", ""
 
     ll_kewwords, hl_keywrds = query[0], query[1]
     if query_param.mode in ["local", "hybrid"]:
